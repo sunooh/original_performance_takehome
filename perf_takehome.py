@@ -58,6 +58,10 @@ class KernelBuilder:
     def add(self, engine, slot):
         self.instrs.append({engine: [slot]})
 
+    def add_packed(self, instr_dict):
+        """Add a packed VLIW instruction with multiple slots in one cycle"""
+        self.instrs.append(instr_dict)
+
     def alloc_scratch(self, name=None, length=1):
         addr = self.scratch_ptr
         if name is not None:
@@ -71,6 +75,13 @@ class KernelBuilder:
         if val not in self.const_map:
             addr = self.alloc_scratch(name)
             self.add("load", ("const", addr, val))
+            self.const_map[val] = addr
+        return self.const_map[val]
+
+    def scratch_const_noload(self, val, name=None):
+        """Allocate constant without emitting load - for deferred loading"""
+        if val not in self.const_map:
+            addr = self.alloc_scratch(name)
             self.const_map[val] = addr
         return self.const_map[val]
 
@@ -89,88 +100,223 @@ class KernelBuilder:
         self, forest_height: int, n_nodes: int, batch_size: int, rounds: int
     ):
         """
-        Like reference_kernel2 but building actual instructions.
-        Scalar implementation using only scalar ALU and load/store.
+        Highly optimized kernel using SIMD vectorization and VLIW packing.
+
+        Key optimizations:
+        1. Process 2*VLEN (16) elements per iteration using two pipelines (A and B)
+        2. Interleave operations to maximize slot utilization
+        3. Use loops with jumps instead of full unrolling
+        4. Pack independent operations into single cycles
+        5. Amortize loop overhead over more elements
         """
-        tmp1 = self.alloc_scratch("tmp1")
-        tmp2 = self.alloc_scratch("tmp2")
-        tmp3 = self.alloc_scratch("tmp3")
-        # Scratch space addresses
+        # Process 2 VLEN vectors per iteration for better throughput
+        STRIDE = 2 * VLEN  # 16 elements per iteration
+
+        # Pre-allocate all constants
+        hash_consts = []
+        for (op1, val1, op2, op3, val3) in HASH_STAGES:
+            hash_consts.append((self.scratch_const_noload(val1), self.scratch_const_noload(val3)))
+
+        zero_const = self.scratch_const_noload(0)
+        one_const = self.scratch_const_noload(1)
+        vlen_const = self.scratch_const_noload(VLEN)
+        stride_const = self.scratch_const_noload(STRIDE)
+
+        # Scalar scratch for parameters
         init_vars = [
-            "rounds",
-            "n_nodes",
-            "batch_size",
-            "forest_height",
-            "forest_values_p",
-            "inp_indices_p",
-            "inp_values_p",
+            "rounds", "n_nodes", "batch_size", "forest_height",
+            "forest_values_p", "inp_indices_p", "inp_values_p",
         ]
         for v in init_vars:
             self.alloc_scratch(v, 1)
-        for i, v in enumerate(init_vars):
-            self.add("load", ("const", tmp1, i))
-            self.add("load", ("load", self.scratch[v], tmp1))
 
-        zero_const = self.scratch_const(0)
-        one_const = self.scratch_const(1)
-        two_const = self.scratch_const(2)
+        # Dual pipeline vectors - A and B
+        v_idx_a = self.alloc_scratch("v_idx_a", VLEN)
+        v_idx_b = self.alloc_scratch("v_idx_b", VLEN)
+        v_val_a = self.alloc_scratch("v_val_a", VLEN)
+        v_val_b = self.alloc_scratch("v_val_b", VLEN)
+        v_node_a = self.alloc_scratch("v_node_a", VLEN)
+        v_node_b = self.alloc_scratch("v_node_b", VLEN)
+        v_tmp1_a = self.alloc_scratch("v_tmp1_a", VLEN)
+        v_tmp1_b = self.alloc_scratch("v_tmp1_b", VLEN)
+        v_tmp2_a = self.alloc_scratch("v_tmp2_a", VLEN)
+        v_tmp2_b = self.alloc_scratch("v_tmp2_b", VLEN)
+        v_addr_a = self.alloc_scratch("v_addr_a", VLEN)
+        v_addr_b = self.alloc_scratch("v_addr_b", VLEN)
 
-        # Pause instructions are matched up with yield statements in the reference
-        # kernel to let you debug at intermediate steps. The testing harness in this
-        # file requires these match up to the reference kernel's yields, but the
-        # submission harness ignores them.
+        # Broadcast vectors for constants
+        v_zero = self.alloc_scratch("v_zero", VLEN)
+        v_one = self.alloc_scratch("v_one", VLEN)
+        v_n_nodes = self.alloc_scratch("v_n_nodes", VLEN)
+        v_fvp = self.alloc_scratch("v_fvp", VLEN)
+
+        # Hash constant vectors
+        v_hash_consts = []
+        for hi in range(len(HASH_STAGES)):
+            v_hash_consts.append((
+                self.alloc_scratch(f"v_hash{hi}_c1", VLEN),
+                self.alloc_scratch(f"v_hash{hi}_c2", VLEN)
+            ))
+
+        # Loop counters and pointers
+        loop_i = self.alloc_scratch("loop_i")
+        loop_round = self.alloc_scratch("loop_round")
+        loop_cond = self.alloc_scratch("loop_cond")
+        tmp_scalar = self.alloc_scratch("tmp_scalar")
+        idx_ptr_a = self.alloc_scratch("idx_ptr_a")
+        idx_ptr_b = self.alloc_scratch("idx_ptr_b")
+        val_ptr_a = self.alloc_scratch("val_ptr_a")
+        val_ptr_b = self.alloc_scratch("val_ptr_b")
+
+        # Load parameters efficiently
+        self.add_packed({"load": [("const", tmp_scalar, 0), ("const", loop_i, 1)]})
+        self.add_packed({"load": [("load", self.scratch["rounds"], tmp_scalar), ("load", self.scratch["n_nodes"], loop_i)]})
+        self.add_packed({"load": [("const", tmp_scalar, 2), ("const", loop_i, 3)]})
+        self.add_packed({"load": [("load", self.scratch["batch_size"], tmp_scalar), ("load", self.scratch["forest_height"], loop_i)]})
+        self.add_packed({"load": [("const", tmp_scalar, 4), ("const", loop_i, 5)]})
+        self.add_packed({"load": [("load", self.scratch["forest_values_p"], tmp_scalar), ("load", self.scratch["inp_indices_p"], loop_i)]})
+        self.add_packed({"load": [("const", tmp_scalar, 6)]})
+        self.add_packed({"load": [("load", self.scratch["inp_values_p"], tmp_scalar)]})
+
+        # Load constants
+        self.add_packed({"load": [("const", zero_const, 0), ("const", one_const, 1)]})
+        self.add_packed({"load": [("const", vlen_const, VLEN), ("const", stride_const, STRIDE)]})
+
+        # Load hash constants
+        for hi in range(len(HASH_STAGES)):
+            c1_addr, c2_addr = hash_consts[hi]
+            (op1, val1, op2, op3, val3) = HASH_STAGES[hi]
+            self.add_packed({"load": [("const", c1_addr, val1), ("const", c2_addr, val3)]})
+
+        # Broadcast constants to vectors
+        self.add_packed({"valu": [
+            ("vbroadcast", v_zero, zero_const),
+            ("vbroadcast", v_one, one_const),
+            ("vbroadcast", v_n_nodes, self.scratch["n_nodes"]),
+            ("vbroadcast", v_fvp, self.scratch["forest_values_p"]),
+        ]})
+
+        # Broadcast hash constants
+        for hi in range(0, len(HASH_STAGES), 3):
+            valu_ops = []
+            for hj in range(hi, min(hi + 3, len(HASH_STAGES))):
+                c1_addr, c2_addr = hash_consts[hj]
+                vc1, vc2 = v_hash_consts[hj]
+                valu_ops.append(("vbroadcast", vc1, c1_addr))
+                valu_ops.append(("vbroadcast", vc2, c2_addr))
+            self.add_packed({"valu": valu_ops})
+
         self.add("flow", ("pause",))
-        # Any debug engine instruction is ignored by the submission simulator
-        self.add("debug", ("comment", "Starting loop"))
 
-        body = []  # array of slots
+        # Initialize round loop
+        self.add_packed({"load": [("const", loop_round, 0)]})
 
-        # Scalar scratch registers
-        tmp_idx = self.alloc_scratch("tmp_idx")
-        tmp_val = self.alloc_scratch("tmp_val")
-        tmp_node_val = self.alloc_scratch("tmp_node_val")
-        tmp_addr = self.alloc_scratch("tmp_addr")
+        round_loop_start = len(self.instrs)
 
-        for round in range(rounds):
-            for i in range(batch_size):
-                i_const = self.scratch_const(i)
-                # idx = mem[inp_indices_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("load", ("load", tmp_idx, tmp_addr)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "idx"))))
-                # val = mem[inp_values_p + i]
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("load", ("load", tmp_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_val, (round, i, "val"))))
-                # node_val = mem[forest_values_p + idx]
-                body.append(("alu", ("+", tmp_addr, self.scratch["forest_values_p"], tmp_idx)))
-                body.append(("load", ("load", tmp_node_val, tmp_addr)))
-                body.append(("debug", ("compare", tmp_node_val, (round, i, "node_val"))))
-                # val = myhash(val ^ node_val)
-                body.append(("alu", ("^", tmp_val, tmp_val, tmp_node_val)))
-                body.extend(self.build_hash(tmp_val, tmp1, tmp2, round, i))
-                body.append(("debug", ("compare", tmp_val, (round, i, "hashed_val"))))
-                # idx = 2*idx + (1 if val % 2 == 0 else 2)
-                body.append(("alu", ("%", tmp1, tmp_val, two_const)))
-                body.append(("alu", ("==", tmp1, tmp1, zero_const)))
-                body.append(("flow", ("select", tmp3, tmp1, one_const, two_const)))
-                body.append(("alu", ("*", tmp_idx, tmp_idx, two_const)))
-                body.append(("alu", ("+", tmp_idx, tmp_idx, tmp3)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "next_idx"))))
-                # idx = 0 if idx >= n_nodes else idx
-                body.append(("alu", ("<", tmp1, tmp_idx, self.scratch["n_nodes"])))
-                body.append(("flow", ("select", tmp_idx, tmp1, tmp_idx, zero_const)))
-                body.append(("debug", ("compare", tmp_idx, (round, i, "wrapped_idx"))))
-                # mem[inp_indices_p + i] = idx
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_indices_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_idx)))
-                # mem[inp_values_p + i] = val
-                body.append(("alu", ("+", tmp_addr, self.scratch["inp_values_p"], i_const)))
-                body.append(("store", ("store", tmp_addr, tmp_val)))
+        # Initialize batch loop and pointers
+        self.add_packed({
+            "load": [("const", loop_i, 0)],
+            "alu": [
+                ("+", idx_ptr_a, self.scratch["inp_indices_p"], zero_const),
+                ("+", val_ptr_a, self.scratch["inp_values_p"], zero_const),
+            ],
+        })
+        self.add_packed({
+            "alu": [
+                ("+", idx_ptr_b, idx_ptr_a, vlen_const),
+                ("+", val_ptr_b, val_ptr_a, vlen_const),
+            ],
+        })
 
-        body_instrs = self.build(body)
-        self.instrs.extend(body_instrs)
-        # Required to match with the yield in reference_kernel2
+        batch_loop_start = len(self.instrs)
+
+        # CYCLE 1-2: Load all indices and values
+        self.add_packed({"load": [("vload", v_idx_a, idx_ptr_a), ("vload", v_idx_b, idx_ptr_b)]})
+        self.add_packed({"load": [("vload", v_val_a, val_ptr_a), ("vload", v_val_b, val_ptr_b)]})
+
+        # CYCLE 3: Compute addresses for both pipelines
+        self.add_packed({"valu": [("+", v_addr_a, v_idx_a, v_fvp), ("+", v_addr_b, v_idx_b, v_fvp)]})
+
+        # CYCLES 4-11: Load node values (scatter-gather, 2 per cycle, interleaved)
+        self.add_packed({"load": [("load", v_node_a + 0, v_addr_a + 0), ("load", v_node_a + 1, v_addr_a + 1)]})
+        self.add_packed({"load": [("load", v_node_b + 0, v_addr_b + 0), ("load", v_node_b + 1, v_addr_b + 1)]})
+        self.add_packed({"load": [("load", v_node_a + 2, v_addr_a + 2), ("load", v_node_a + 3, v_addr_a + 3)]})
+        self.add_packed({"load": [("load", v_node_b + 2, v_addr_b + 2), ("load", v_node_b + 3, v_addr_b + 3)]})
+        self.add_packed({"load": [("load", v_node_a + 4, v_addr_a + 4), ("load", v_node_a + 5, v_addr_a + 5)]})
+        self.add_packed({"load": [("load", v_node_b + 4, v_addr_b + 4), ("load", v_node_b + 5, v_addr_b + 5)]})
+        self.add_packed({"load": [("load", v_node_a + 6, v_addr_a + 6), ("load", v_node_a + 7, v_addr_a + 7)]})
+        self.add_packed({"load": [("load", v_node_b + 6, v_addr_b + 6), ("load", v_node_b + 7, v_addr_b + 7)]})
+
+        # XOR val with node_val for both pipelines
+        self.add_packed({"valu": [("^", v_val_a, v_val_a, v_node_a), ("^", v_val_b, v_val_b, v_node_b)]})
+
+        # Hash computation - dual pipeline, using valu limit of 6
+        for hi, (op1, val1, op2, op3, val3) in enumerate(HASH_STAGES):
+            vc1, vc2 = v_hash_consts[hi]
+            # First cycle: compute tmp1 and tmp2 for both A and B
+            self.add_packed({"valu": [
+                (op1, v_tmp1_a, v_val_a, vc1), (op3, v_tmp2_a, v_val_a, vc2),
+                (op1, v_tmp1_b, v_val_b, vc1), (op3, v_tmp2_b, v_val_b, vc2),
+            ]})
+            # Second cycle: combine for both A and B
+            self.add_packed({"valu": [
+                (op2, v_val_a, v_tmp1_a, v_tmp2_a),
+                (op2, v_val_b, v_tmp1_b, v_tmp2_b),
+            ]})
+
+        # idx computation for both pipelines
+        # tmp1 = val & 1, idx = idx + idx (double)
+        self.add_packed({"valu": [
+            ("&", v_tmp1_a, v_val_a, v_one), ("+", v_idx_a, v_idx_a, v_idx_a),
+            ("&", v_tmp1_b, v_val_b, v_one), ("+", v_idx_b, v_idx_b, v_idx_b),
+        ]})
+        # tmp1 = 1 + tmp1
+        self.add_packed({"valu": [
+            ("+", v_tmp1_a, v_tmp1_a, v_one),
+            ("+", v_tmp1_b, v_tmp1_b, v_one),
+        ]})
+        # idx = idx + tmp1
+        self.add_packed({"valu": [
+            ("+", v_idx_a, v_idx_a, v_tmp1_a),
+            ("+", v_idx_b, v_idx_b, v_tmp1_b),
+        ]})
+        # tmp1 = idx < n_nodes
+        self.add_packed({"valu": [
+            ("<", v_tmp1_a, v_idx_a, v_n_nodes),
+            ("<", v_tmp1_b, v_idx_b, v_n_nodes),
+        ]})
+
+        # vselect (only 1 flow op per cycle)
+        self.add_packed({"flow": [("vselect", v_idx_a, v_tmp1_a, v_idx_a, v_zero)]})
+        self.add_packed({"flow": [("vselect", v_idx_b, v_tmp1_b, v_idx_b, v_zero)]})
+
+        # Store results (2 stores per cycle limit)
+        self.add_packed({"store": [("vstore", idx_ptr_a, v_idx_a), ("vstore", val_ptr_a, v_val_a)]})
+        self.add_packed({"store": [("vstore", idx_ptr_b, v_idx_b), ("vstore", val_ptr_b, v_val_b)]})
+
+        # Update pointers and loop counter
+        self.add_packed({"alu": [
+            ("+", idx_ptr_a, idx_ptr_a, stride_const),
+            ("+", idx_ptr_b, idx_ptr_b, stride_const),
+            ("+", val_ptr_a, val_ptr_a, stride_const),
+            ("+", val_ptr_b, val_ptr_b, stride_const),
+            ("+", loop_i, loop_i, stride_const),
+        ]})
+
+        # Check loop condition
+        self.add_packed({"alu": [("<", loop_cond, loop_i, self.scratch["batch_size"])]})
+
+        # Jump back if more batches
+        self.add_packed({"flow": [("cond_jump", loop_cond, batch_loop_start)]})
+
+        # Increment round and check
+        self.add_packed({"alu": [("+", loop_round, loop_round, one_const)]})
+        self.add_packed({"alu": [("<", loop_cond, loop_round, self.scratch["rounds"])]})
+
+        # Jump back if more rounds
+        self.add_packed({"flow": [("cond_jump", loop_cond, round_loop_start)]})
+
+        # Final pause
         self.instrs.append({"flow": [("pause",)]})
 
 BASELINE = 147734
